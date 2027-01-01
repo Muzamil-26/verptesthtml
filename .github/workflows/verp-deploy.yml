@@ -56,7 +56,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-verp-${{ inputs.root_directory }}-
       - name: Report cache status
-        run: echo "Dependency cache hit: ${{ steps.cache.outputs.cache-hit }}"
+        run: 'echo "Dependency cache hit: ${{ steps.cache.outputs.cache-hit }}"'
       - name: Install and build
         env:
           VERP_ENV: ${{ inputs.environment == 'Preview' && secrets.VERP_ENV_PREVIEW || secrets.VERP_ENV }}
@@ -88,18 +88,26 @@ jobs:
           const run = (cmd) => execSync(cmd, { cwd: root, env, stdio: 'inherit' });
           const has = (f) => fs.existsSync(path.join(root, f));
           let out = root;
+          // No package.json (static HTML site): skip install/build
+          // entirely and publish the output folder as-is. The same
+          // applies when a package.json exists but there is no build
+          // command and no build script to run.
           if (has('package.json')) {
             const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-            if (has('pnpm-lock.yaml')) run('corepack enable && pnpm install --frozen-lockfile');
-            else if (has('yarn.lock')) run('corepack enable && yarn install');
-            else run(has('package-lock.json') ? 'npm ci' : 'npm install');
-            let cmd = process.env.BUILD_CMD || 'npm run build';
-            const isVite = Boolean({ ...pkg.dependencies, ...pkg.devDependencies }.vite);
-            if (isVite && /^(npm|pnpm) run build$/.test(cmd)) cmd += ' -- --base=' + base;
-            run(cmd);
-            const wanted = process.env.OUT_DIR || ['dist', 'build', 'out'].find(has);
-            if (!wanted) throw new Error('Output folder not found. Set Output Directory in project settings.');
-            out = inside(path.join(path.relative(repo, root), wanted));
+            let cmd = process.env.BUILD_CMD || (pkg.scripts?.build ? 'npm run build' : '');
+            if (cmd) {
+              if (has('pnpm-lock.yaml')) run('corepack enable && pnpm install --frozen-lockfile');
+              else if (has('yarn.lock')) run('corepack enable && yarn install');
+              else run(has('package-lock.json') ? 'npm ci' : 'npm install');
+              const isVite = Boolean({ ...pkg.dependencies, ...pkg.devDependencies }.vite);
+              if (isVite && /^(npm|pnpm) run build$/.test(cmd)) cmd += ' -- --base=' + base;
+              run(cmd);
+              const wanted = process.env.OUT_DIR || ['dist', 'build', 'out'].find(has);
+              if (!wanted) throw new Error('Output folder not found. Set Output Directory in project settings.');
+              out = inside(path.join(path.relative(repo, root), wanted));
+            } else if (process.env.OUT_DIR) {
+              out = inside(path.join(path.relative(repo, root), process.env.OUT_DIR));
+            }
           } else if (process.env.OUT_DIR) {
             out = inside(path.join(path.relative(repo, root), process.env.OUT_DIR));
           }
