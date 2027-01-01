@@ -1,0 +1,150 @@
+# Added by Verp. Builds this repo and publishes it to GitHub Pages.
+# Production: Pages artifact deploy of this repo.
+# Preview: build output is pushed to the "<repo>-verp-previews" repo under
+# previews/<branch>/ (production Pages is never touched by previews).
+name: Verp Deploy
+run-name: verp-${{ inputs.deployment_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_id: { required: true, type: string }
+      ref: { required: false, type: string, default: '' }
+      root_directory: { required: false, type: string, default: '' }
+      build_command: { required: false, type: string, default: '' }
+      output_directory: { required: false, type: string, default: '' }
+      environment: { required: false, type: string, default: 'Production' }
+      preview_path: { required: false, type: string, default: '' }
+      preview_repo: { required: false, type: string, default: '' }
+      preview_base_path: { required: false, type: string, default: '' }
+      custom_domain: { required: false, type: string, default: '' }
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: verp-pages-${{ inputs.environment }}-${{ inputs.preview_path }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - id: pages
+        uses: actions/configure-pages@v6
+      # Build cache: npm download cache + node_modules, keyed by the
+      # lockfile hash and root directory.
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            **/node_modules
+          key: ${{ runner.os }}-verp-${{ inputs.root_directory }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-verp-${{ inputs.root_directory }}-
+      - name: Report cache status
+        run: echo "Dependency cache hit: ${{ steps.cache.outputs.cache-hit }}"
+      - name: Install and build
+        env:
+          VERP_ENV: ${{ inputs.environment == 'Preview' && secrets.VERP_ENV_PREVIEW || secrets.VERP_ENV }}
+          ROOT_DIR: ${{ inputs.root_directory }}
+          BUILD_CMD: ${{ inputs.build_command }}
+          OUT_DIR: ${{ inputs.output_directory }}
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PREVIEW_BASE_PATH: ${{ inputs.preview_base_path }}
+          CUSTOM_DOMAIN: ${{ inputs.custom_domain }}
+        run: |
+          cat > "$RUNNER_TEMP/verp-build.cjs" <<'JS'
+          const fs = require('fs');
+          const path = require('path');
+          const { execSync } = require('child_process');
+          const repo = process.cwd();
+          const inside = (p) => {
+            const full = path.resolve(repo, p);
+            if (full !== repo && !full.startsWith(repo + path.sep)) throw new Error('Folder is outside the repository: ' + p);
+            return full;
+          };
+          const root = inside(process.env.ROOT_DIR || '.');
+          const base = (process.env.PREVIEW_BASE_PATH || process.env.BASE_PATH || '') + '/';
+          const userEnv = JSON.parse(process.env.VERP_ENV || '{}');
+          for (const v of Object.values(userEnv)) {
+            for (const line of String(v).split('\n')) if (line.length > 3) console.log('::add-mask::' + line);
+          }
+          const env = { ...process.env, PUBLIC_URL: base, ...userEnv };
+          delete env.VERP_ENV;
+          const run = (cmd) => execSync(cmd, { cwd: root, env, stdio: 'inherit' });
+          const has = (f) => fs.existsSync(path.join(root, f));
+          let out = root;
+          if (has('package.json')) {
+            const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+            if (has('pnpm-lock.yaml')) run('corepack enable && pnpm install --frozen-lockfile');
+            else if (has('yarn.lock')) run('corepack enable && yarn install');
+            else run(has('package-lock.json') ? 'npm ci' : 'npm install');
+            let cmd = process.env.BUILD_CMD || 'npm run build';
+            const isVite = Boolean({ ...pkg.dependencies, ...pkg.devDependencies }.vite);
+            if (isVite && /^(npm|pnpm) run build$/.test(cmd)) cmd += ' -- --base=' + base;
+            run(cmd);
+            const wanted = process.env.OUT_DIR || ['dist', 'build', 'out'].find(has);
+            if (!wanted) throw new Error('Output folder not found. Set Output Directory in project settings.');
+            out = inside(path.join(path.relative(repo, root), wanted));
+          } else if (process.env.OUT_DIR) {
+            out = inside(path.join(path.relative(repo, root), process.env.OUT_DIR));
+          }
+          const index = path.join(out, 'index.html');
+          if (!fs.existsSync(index)) throw new Error('index.html not found in: ' + out);
+          const notFound = path.join(out, '404.html');
+          if (!fs.existsSync(notFound)) fs.copyFileSync(index, notFound);
+          if (process.env.CUSTOM_DOMAIN) {
+            fs.writeFileSync(path.join(out, 'CNAME'), process.env.CUSTOM_DOMAIN + '\n');
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'dir=' + out + '\n');
+          JS
+          node "$RUNNER_TEMP/verp-build.cjs"
+        id: build
+      - name: Publish preview
+        if: inputs.environment == 'Preview'
+        env:
+          PREVIEW_TOKEN: ${{ secrets.VERP_PREVIEW_TOKEN }}
+          PREVIEW_REPO: ${{ inputs.preview_repo }}
+          PREVIEW_PATH: ${{ inputs.preview_path }}
+          BUILD_DIR: ${{ steps.build.outputs.dir }}
+        run: |
+          set -e
+          git config --global user.name "Verp"
+          git config --global user.email "verp@users.noreply.github.com"
+          rm -rf "$RUNNER_TEMP/previews"
+          git clone --branch gh-pages --depth 1 \
+            "https://x-access-token:${PREVIEW_TOKEN}@github.com/${PREVIEW_REPO}.git" \
+            "$RUNNER_TEMP/previews"
+          mkdir -p "$RUNNER_TEMP/previews/$PREVIEW_PATH"
+          rm -rf "$RUNNER_TEMP/previews/$PREVIEW_PATH"
+          mkdir -p "$RUNNER_TEMP/previews/$PREVIEW_PATH"
+          cp -R "$BUILD_DIR"/. "$RUNNER_TEMP/previews/$PREVIEW_PATH"/
+          cd "$RUNNER_TEMP/previews"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Preview unchanged; nothing to publish."
+          else
+            git commit -m "preview: $PREVIEW_PATH"
+            git push origin gh-pages
+          fi
+      - uses: actions/upload-pages-artifact@v5
+        if: inputs.environment != 'Preview'
+        with:
+          path: ${{ steps.build.outputs.dir }}
+      - id: deploy
+        uses: actions/deploy-pages@v5
+        if: inputs.environment != 'Preview'
